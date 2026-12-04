@@ -32,6 +32,7 @@ func TestBuildConfigMap(t *testing.T) {
 	testCases := map[string]struct {
 		configuration                kueue.KueueConfiguration
 		gvrToKind                    map[string]string
+		draAPIsUnavailable           bool
 		draConsumableCapacityEnabled bool
 		tlsOpts                      *configapi.TLSOptions
 		wantCfgMap                   *corev1.ConfigMap
@@ -1156,6 +1157,72 @@ webhook:
 			},
 			wantErr: nil,
 		},
+		"dra apis unavailable turns off dra gates and drops device class mappings": {
+			draAPIsUnavailable: true,
+			configuration: kueue.KueueConfiguration{
+				Integrations: kueue.Integrations{
+					Frameworks: []kueue.KueueIntegration{kueue.KueueIntegrationBatchJob},
+				},
+				Resources: kueue.Resources{
+					DeviceClassMappings: []kueue.DeviceClassMapping{
+						{
+							Name:             "example.com/gpus",
+							DeviceClassNames: []kueue.DeviceClassName{"gpu.example.com", "gpu-large.example.com"},
+						},
+					},
+				},
+			},
+			wantCfgMap: &corev1.ConfigMap{
+				Data: map[string]string{
+					controllerManagerConfigYaml: `apiVersion: config.kueue.x-k8s.io/v1beta2
+clientConnection:
+  burst: 100
+  qps: 50
+controller:
+  groupKindConcurrency:
+    ClusterQueue.kueue.x-k8s.io: 1
+    Job.batch: 5
+    LocalQueue.kueue.x-k8s.io: 1
+    Pod: 5
+    ResourceFlavor.kueue.x-k8s.io: 1
+    Workload.kueue.x-k8s.io: 5
+featureGates:
+  KueueDRAIntegration: false
+  KueueDRAIntegrationConsumableCapacity: false
+  KueueDRAIntegrationExtendedResource: false
+  KueueDRAIntegrationPartitionableDevices: false
+  KueueDRAIntegrationPrioritizedList: false
+health:
+  healthProbeBindAddress: :8081
+integrations:
+  frameworks:
+  - batch/job
+internalCertManagement:
+  enable: false
+kind: Configuration
+leaderElection:
+  leaderElect: true
+  leaseDuration: 2m17s
+  renewDeadline: 1m47s
+  resourceLock: ""
+  resourceName: ""
+  resourceNamespace: ""
+  retryPeriod: 26s
+manageJobsWithoutQueueName: false
+managedJobsNamespaceSelector:
+  matchLabels:
+    kueue.openshift.io/managed: "true"
+metrics:
+  bindAddress: :8443
+  enableClusterQueueResources: true
+namespace: test
+webhook:
+  port: 9443
+`,
+				},
+			},
+			wantErr: nil,
+		},
 		"dra with capacity source": {
 			draConsumableCapacityEnabled: true,
 			configuration: kueue.KueueConfiguration{
@@ -2016,7 +2083,7 @@ webhook:
 
 	for desc, tc := range testCases {
 		t.Run(desc, func(t *testing.T) {
-			got, err := BuildConfigMap("test", tc.configuration, tc.gvrToKind, tc.draConsumableCapacityEnabled, tc.tlsOpts)
+			got, err := BuildConfigMap("test", tc.configuration, tc.gvrToKind, tc.draAPIsUnavailable, tc.draConsumableCapacityEnabled, tc.tlsOpts)
 			if err != nil && tc.wantErr == nil {
 				t.Fatalf("Unexpected error: want=%v, got=%v", tc.wantErr, err)
 			}
@@ -2035,9 +2102,37 @@ func TestBuildFeatureGatesForDRASources(t *testing.T) {
 
 	testCases := map[string]struct {
 		kueueCfg                     kueue.KueueConfiguration
+		draAPIsUnavailable           bool
 		draConsumableCapacityEnabled bool
 		want                         map[string]bool
 	}{
+		"dra apis unavailable turns off dra gates": {
+			kueueCfg:           kueue.KueueConfiguration{Resources: capacityResources},
+			draAPIsUnavailable: true,
+			want: map[string]bool{
+				"KueueDRAIntegration":                     false,
+				"KueueDRAIntegrationExtendedResource":     false,
+				"KueueDRAIntegrationPartitionableDevices": false,
+				consumableCapacityGate:                    false,
+				"KueueDRAIntegrationPrioritizedList":      false,
+			},
+		},
+		"dra apis unavailable keeps other gates": {
+			kueueCfg: kueue.KueueConfiguration{
+				Integrations: kueue.Integrations{
+					Frameworks: []kueue.KueueIntegration{kueue.KueueIntegrationDisaggregatedSet},
+				},
+			},
+			draAPIsUnavailable: true,
+			want: map[string]bool{
+				"DisaggregatedSetIntegration":             true,
+				"KueueDRAIntegration":                     false,
+				"KueueDRAIntegrationExtendedResource":     false,
+				"KueueDRAIntegrationPartitionableDevices": false,
+				consumableCapacityGate:                    false,
+				"KueueDRAIntegrationPrioritizedList":      false,
+			},
+		},
 		"capacity source enables consumable capacity gate": {
 			kueueCfg:                     kueue.KueueConfiguration{Resources: capacityResources},
 			draConsumableCapacityEnabled: true,
@@ -2097,7 +2192,7 @@ func TestBuildFeatureGatesForDRASources(t *testing.T) {
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			got := buildFeatureGates(tc.kueueCfg, tc.draConsumableCapacityEnabled)
+			got := buildFeatureGates(tc.kueueCfg, tc.draAPIsUnavailable, tc.draConsumableCapacityEnabled)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Fatalf("unexpected feature gates (-want,+got):\n%s", diff)
 			}

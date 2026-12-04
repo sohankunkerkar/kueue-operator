@@ -37,8 +37,19 @@ import (
 
 const controllerManagerConfigYaml = "controller_manager_config.yaml"
 
-func BuildConfigMap(namespace string, kueueCfg kueue.KueueConfiguration, gvrToKind map[string]string, draConsumableCapacityEnabled bool, tlsOpts *configapi.TLSOptions) (*corev1.ConfigMap, error) {
-	config, err := defaultKueueConfigurationTemplate(namespace, kueueCfg, gvrToKind, draConsumableCapacityEnabled, tlsOpts)
+// draFeatureGates are the Kueue DRA gates that are on by default in the
+// operand version. Kueue rejects an unknown gate, so keep this list in sync
+// with the upstream Kueue version in upstream/kueue/src.
+var draFeatureGates = []string{
+	"KueueDRAIntegration",
+	"KueueDRAIntegrationExtendedResource",
+	"KueueDRAIntegrationPartitionableDevices",
+	"KueueDRAIntegrationConsumableCapacity",
+	"KueueDRAIntegrationPrioritizedList",
+}
+
+func BuildConfigMap(namespace string, kueueCfg kueue.KueueConfiguration, gvrToKind map[string]string, draAPIsUnavailable, draConsumableCapacityEnabled bool, tlsOpts *configapi.TLSOptions) (*corev1.ConfigMap, error) {
+	config, err := defaultKueueConfigurationTemplate(namespace, kueueCfg, gvrToKind, draAPIsUnavailable, draConsumableCapacityEnabled, tlsOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -208,8 +219,8 @@ func buildFairSharing(preemption kueue.Preemption) *configapi.FairSharing {
 	}
 }
 
-func buildResources(resources kueue.Resources, draConsumableCapacityEnabled bool) *configapi.Resources {
-	if len(resources.DeviceClassMappings) == 0 {
+func buildResources(resources kueue.Resources, draAPIsUnavailable, draConsumableCapacityEnabled bool) *configapi.Resources {
+	if draAPIsUnavailable || len(resources.DeviceClassMappings) == 0 {
 		return nil
 	}
 
@@ -271,7 +282,7 @@ func buildResources(resources kueue.Resources, draConsumableCapacityEnabled bool
 	}
 }
 
-func buildFeatureGates(kueueCfg kueue.KueueConfiguration, draConsumableCapacityEnabled bool) map[string]bool {
+func buildFeatureGates(kueueCfg kueue.KueueConfiguration, draAPIsUnavailable, draConsumableCapacityEnabled bool) map[string]bool {
 	gates := []struct {
 		name    string
 		enabled bool
@@ -311,6 +322,15 @@ func buildFeatureGates(kueueCfg kueue.KueueConfiguration, draConsumableCapacityE
 	for _, g := range gates {
 		if g.enabled {
 			featureGates[g.name] = true
+		}
+	}
+	if draAPIsUnavailable {
+		// Kueue checks the DeviceClass API without a version, so it finds the
+		// beta API (for example on a TechPreviewNoUpgrade cluster), then fails to
+		// watch resource.k8s.io/v1 and exits. Turn off DRA and every default-on
+		// gate that depends on KueueDRAIntegration, or Kueue rejects the config.
+		for _, name := range draFeatureGates {
+			featureGates[name] = false
 		}
 	}
 	if len(featureGates) == 0 {
@@ -365,7 +385,7 @@ func buildAdmissionFairSharing(admissionFairSharing kueue.AdmissionFairSharing) 
 	return result, nil
 }
 
-func defaultKueueConfigurationTemplate(namespace string, kueueCfg kueue.KueueConfiguration, gvrToKind map[string]string, draConsumableCapacityEnabled bool, tlsOpts *configapi.TLSOptions) (*configapi.Configuration, error) {
+func defaultKueueConfigurationTemplate(namespace string, kueueCfg kueue.KueueConfiguration, gvrToKind map[string]string, draAPIsUnavailable, draConsumableCapacityEnabled bool, tlsOpts *configapi.TLSOptions) (*configapi.Configuration, error) {
 	admissionFairSharing, err := buildAdmissionFairSharing(kueueCfg.AdmissionFairSharing)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build admission fair sharing: %w", err)
@@ -422,8 +442,8 @@ func defaultKueueConfigurationTemplate(namespace string, kueueCfg kueue.KueueCon
 		ManageJobsWithoutQueueName: buildManagedJobsWithoutQueueName(kueueCfg.WorkloadManagement),
 		WaitForPodsReady:           buildWaitForPodsReady(kueueCfg.GangScheduling),
 		FairSharing:                buildFairSharing(kueueCfg.Preemption),
-		Resources:                  buildResources(kueueCfg.Resources, draConsumableCapacityEnabled),
-		FeatureGates:               buildFeatureGates(kueueCfg, draConsumableCapacityEnabled),
+		Resources:                  buildResources(kueueCfg.Resources, draAPIsUnavailable, draConsumableCapacityEnabled),
+		FeatureGates:               buildFeatureGates(kueueCfg, draAPIsUnavailable, draConsumableCapacityEnabled),
 		MultiKueue:                 mapOperatorMultiKueueToKueue(kueueCfg.MultiKueue, gvrToKind),
 		AdmissionFairSharing:       admissionFairSharing,
 	}, nil

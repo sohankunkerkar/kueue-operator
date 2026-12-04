@@ -128,6 +128,7 @@ type TargetConfigReconciler struct {
 	isOpenShift                    bool
 	draPartitionableDevicesEnabled bool
 	draConsumableCapacityEnabled   bool
+	draAPIsUnavailable             bool
 }
 
 // computeSpecHash computes a SHA256 hash of the given object's spec.
@@ -363,15 +364,17 @@ func (c *TargetConfigReconciler) sync(ctx context.Context, syncCtx factory.SyncC
 		Kind:    "DeviceClass",
 	})
 	if err != nil {
+		// Keep the previous value so a discovery error does not restart Kueue.
 		klog.Errorf("unable to check if DRA APIs are available: %v", err)
-	} else if found {
-		draAPIsAvailable = true
+	} else {
+		draAPIsAvailable = found
+		c.draAPIsUnavailable = !found
 	}
 
 	// KueueDRAIntegration is Beta in Kueue 0.18+ and enabled by default.
 	// DRA requires resource.k8s.io/v1 APIs (OCP 4.21+). On older clusters,
-	// deviceClassMappings are preserved in the configmap but won't take effect
-	// until the cluster is upgraded and the DRA APIs become available.
+	// the operator turns off the Kueue DRA gates and leaves deviceClassMappings
+	// out of the configmap until the cluster is upgraded.
 	if len(kueue.Spec.Config.Resources.DeviceClassMappings) > 0 && !draAPIsAvailable {
 		klog.Warningf("DRA APIs (resource.k8s.io/v1) not available on this cluster. DRA requires Kubernetes 1.34+ (OCP 4.21+)")
 		c.eventRecorder.Eventf("DRAUnsupported", "DRA APIs not available, deviceClassMappings will not take effect until the cluster is upgraded")
@@ -1387,7 +1390,7 @@ func (c *TargetConfigReconciler) resolveGVRsToKinds(frameworks []kueuev1.Externa
 }
 
 func (c *TargetConfigReconciler) buildAndApplyConfigMap(ctx context.Context, oldCfgMap *v1.ConfigMap, kueueCfg kueuev1.KueueConfiguration, gvrToKind map[string]string, tlsOpts *kueueconfigapi.TLSOptions) (*v1.ConfigMap, bool, error) {
-	cfgMap, buildErr := configmap.BuildConfigMap(c.operatorNamespace, kueueCfg, gvrToKind, c.draConsumableCapacityEnabled, tlsOpts)
+	cfgMap, buildErr := configmap.BuildConfigMap(c.operatorNamespace, kueueCfg, gvrToKind, c.draAPIsUnavailable, c.draConsumableCapacityEnabled, tlsOpts)
 	if buildErr != nil {
 		klog.Errorf("Cannot build configmap %s for kueue", c.operatorNamespace)
 		return nil, false, buildErr
